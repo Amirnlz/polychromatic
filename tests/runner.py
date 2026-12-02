@@ -11,6 +11,8 @@ import bulkapply
 import effects
 import fx
 import middleman
+import logitech
+import theme
 
 loader = unittest.TestLoader()
 suite  = unittest.TestSuite()
@@ -20,6 +22,8 @@ suite.addTests(loader.loadTestsFromModule(bulkapply))
 suite.addTests(loader.loadTestsFromModule(effects))
 suite.addTests(loader.loadTestsFromModule(fx))
 suite.addTests(loader.loadTestsFromModule(middleman))
+suite.addTests(loader.loadTestsFromModule(logitech))
+suite.addTests(loader.loadTestsFromModule(theme))
 
 # Initialize runner
 runner = unittest.TextTestRunner()
