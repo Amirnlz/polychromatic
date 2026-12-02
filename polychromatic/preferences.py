@@ -90,6 +90,7 @@ def load_file(filepath):
         _validate("controller", "landing_tab", int, 0)
         _validate("controller", "show_menu_bar", bool, True)
         _validate("controller", "system_qt_theme", bool, False)
+        _validate("controller", "theme", str, "system")
         _validate("controller", "window_behaviour", int, 0)
         _validate("controller", "toolbar_style", int, TOOLBAR_STYLE_ALONGSIDE)
         _validate("tray", "autostart", bool, True)
@@ -416,14 +417,6 @@ def get_colour_list(_):
 
     return colours
 
-
-def get_custom_icons():
-    """
-    Returns a list of all the icons currently stored in the user's "custom icons"
-    folder. This is used by the icon picker. Save data will reference images
-    by a relative file name.
-    """
-    return os.listdir(path.custom_icons)
 
 
 def init(_):
