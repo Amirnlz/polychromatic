@@ -14,8 +14,8 @@ from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                              QDialog, QDialogButtonBox, QGridLayout,
-                             QHBoxLayout, QLabel, QPushButton, QScrollArea,
-                             QSizePolicy, QSlider, QTableWidget, QTableWidgetItem,
+                             QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+                             QSlider, QTableWidget, QTableWidgetItem,
                              QTabWidget, QToolButton, QTreeWidget,
                              QTreeWidgetItem, QVBoxLayout, QWidget)
 
@@ -25,7 +25,7 @@ from polychromatic.procpid import DeviceSoftwareState
 from .. import bulkapply, common
 from .. import preferences as pref
 from ..backends._backend import Backend as Backend
-from . import components, lighting, motion, preview, shared
+from . import components, shared
 
 # Error codes
 ERROR_NO_DEVICE = 0
@@ -34,6 +34,9 @@ ERROR_NO_BACKEND = 2
 
 # Saved colours offered on the page. The colour picker lists all of them.
 SWATCH_LIMIT = 8
+
+# Stand-in colours for previewing effects that choose their own
+MULTICOLOUR_PREVIEW = ["#28B67A", "#2F7DE1", "#E0483A"]
 
 
 class DevicesTab(shared.TabData):
@@ -50,10 +53,6 @@ class DevicesTab(shared.TabData):
         self.nav_buttons = {}
         self.preview = None
         self.zone_colour_positions = {}
-        self.rendered = None        # Key of the page showing now
-        self.reloading = False
-        self.last_lighting = {}     # Serial: ZoneLightings last drawn
-        self.sections = {}          # Serial: "lighting" or "sensitivity"
 
         # UI Elements
         self.Contents = self.main_window.findChild(QWidget, "DeviceContents")
@@ -132,9 +131,6 @@ class DevicesTab(shared.TabData):
         self.nav_layout.addWidget(button)
 
     def _nav_clicked(self, key, opener):
-        # Another page being shown fades in as a whole
-        if key != self.selected and self.tabs.currentIndex() == 0:
-            motion.fade_in(self.Contents)
         self.selected = key
 
         if self.tabs.currentIndex() != 0:
@@ -157,11 +153,7 @@ class DevicesTab(shared.TabData):
         parts = [device.form_factor["label"]]
 
         dpi_option = self._find_dpi_stage_option(device)
-        if device.sensitivity:
-            active = [stage for stage in device.sensitivity.stages if stage.active and stage.enabled]
-            if active:
-                parts.append(f"{active[0].dpi} DPI")
-        elif dpi_option:
+        if dpi_option:
             active = self.middleman.get_active_parameter(dpi_option)
             if active:
                 parts.append(active.label)
@@ -216,7 +208,6 @@ class DevicesTab(shared.TabData):
         layout = self.Contents.layout()
         shared.clear_layout(layout)
         self.preview = None
-        self.rendered = None
         return layout
 
     def open_device(self, device: Backend.DeviceItem):
@@ -224,19 +215,8 @@ class DevicesTab(shared.TabData):
         Show details and controls for changing the current hardware state
         of the specified device.
         """
-        # Drawing waits until the page is complete, so it does not flicker
-        self.Contents.setUpdatesEnabled(False)
-        try:
-            self._open_device(device)
-        finally:
-            self.Contents.setUpdatesEnabled(True)
-
-    def _open_device(self, device: Backend.DeviceItem):
         self.current_device = device
         self.selected = ("device", device.serial)
-
-        # Reloading the page after a change keeps what was on screen to blend from
-        self.reloading = self.rendered == self.selected
         self._highlight_nav()
 
         # Keyboard users stay on the same control when the page is rebuilt
@@ -274,23 +254,10 @@ class DevicesTab(shared.TabData):
                         option.active = False
 
         single_zone = len(device.zones) == 1
-        sensitivity = device.sensitivity
-        section = self.sections.get(device.serial, "lighting") if sensitivity else "lighting"
-        hero_brightness = self._find_brightness(device.zones[0]) if single_zone and section == "lighting" else None
+        hero_brightness = self._find_brightness(device.zones[0]) if single_zone else None
 
         if any(self._zone_has_lighting(zone) for zone in device.zones):
             layout.addWidget(self._create_hero(device, hero_brightness, sw_effect))
-
-        if sensitivity:
-            layout.addWidget(self._create_section_switcher(device, section))
-
-        if sensitivity and section == "sensitivity":
-            self._create_sensitivity_page(layout, device)
-            layout.addStretch()
-            self._restore_focus(focus_key)
-            self.rendered = self.selected
-            self.set_cursor_normal()
-            return
 
         main_cards = []
         other_widgets = []
@@ -320,8 +287,10 @@ class DevicesTab(shared.TabData):
                     effect_card.add(control)
                 main_cards.append(effect_card)
 
-        # General device controls. Mice with editable stages have a page for them.
-        dpi_card = None if sensitivity else self._create_pointer_card(device)
+        # General device controls
+        dpi_card = self._create_pointer_card(device)
+
+        # TODO: Button to set compatible software effects - or as "Custom" effect?
 
         # -- Information about OpenRazer daemon's built-in macro feature (deprecated)
         if device.has_macro_keys:
@@ -353,22 +322,13 @@ class DevicesTab(shared.TabData):
 
         layout.addStretch()
         self._restore_focus(focus_key)
-        self.rendered = self.selected
         self.set_cursor_normal()
 
     def reload_device(self):
         """
-        Reloads the current device page, staying at the same place on it.
+        Reloads the current device page.
         """
-        scroll_area = self.main_window.findChild(QScrollArea, "DeviceScrollArea")
-        scroll_bar = scroll_area.verticalScrollBar() if scroll_area else None
-        position = scroll_bar.value() if scroll_bar else 0
-
         self.open_device(self.current_device)
-
-        # The new page has no height until the layout has run
-        if scroll_bar and position:
-            QTimer.singleShot(0, lambda: scroll_bar.setValue(position))
 
     def _reload_all(self):
         """
@@ -415,15 +375,14 @@ class DevicesTab(shared.TabData):
 
     def _get_preview_lighting(self, device, sw_effect):
         """
-        Returns a lighting.ZoneLighting for each zone that has lighting, with
-        what is selected for it: the effect, its option, colours and
-        brightness.
+        Returns (list of colours, brightness from 0 to 1) to draw the preview.
         """
-        zones = []
-        form_factor = device.form_factor["id"]
+        colours = []
+        levels = []
+        multi_zone = len(device.zones) > 1
 
         for zone in device.zones:
-            brightness = 1.0
+            brightness = None
             for option in zone.options:
                 if option.uid != "brightness":
                     continue
@@ -433,29 +392,30 @@ class DevicesTab(shared.TabData):
                     brightness = 1.0 if option.active else 0.0
 
             effect = self.middleman.get_active_effect(zone)
-            if not effect:
-                continue
+            if effect and effect.uid == "none":
+                brightness = 0.0
+            if brightness is not None:
+                levels.append(brightness)
 
-            if sw_effect:
-                zones.append(lighting.ZoneLighting(zone.zone_id, "software", level=brightness))
-                continue
+            if effect and effect.uid != "none":
+                required = self.middleman.get_active_colours_required(effect)
+                if required:
+                    shown = effect.colours[:1] if multi_zone else effect.colours[:required]
+                    colours += shown
+                else:
+                    colours += MULTICOLOUR_PREVIEW
 
-            parameter = self.middleman.get_active_parameter(effect)
-            required = self.middleman.get_active_colours_required(effect)
-            zones.append(lighting.describe(
-                zone.zone_id, effect.uid, parameter.data if parameter else None,
-                effect.colours[:required] if required else [], brightness, form_factor))
+        if sw_effect:
+            colours = MULTICOLOUR_PREVIEW
 
-        return zones
+        return colours, max(levels) if levels else 1.0
 
     def _refresh_preview(self):
         if not self.preview:
             return
 
         sw_effect = DeviceSoftwareState(self.current_device.serial).get_effect()
-        zones = self._get_preview_lighting(self.current_device, sw_effect)
-        self.last_lighting[self.current_device.serial] = zones
-        self.preview.set_lighting(zones)
+        self.preview.set_lighting(*self._get_preview_lighting(self.current_device, sw_effect))
 
     def _create_hero(self, device, brightness, sw_effect):
         """
@@ -468,10 +428,8 @@ class DevicesTab(shared.TabData):
         layout.setContentsMargins(10, 4, 10, 4)
         layout.setSpacing(24)
 
-        zones = self._get_preview_lighting(device, sw_effect)
-        previous = self.last_lighting.get(device.serial) if self.reloading else None
-        self.preview = preview.DevicePreview(device.form_factor["id"], zones, previous)
-        self.last_lighting[device.serial] = zones
+        colours, level = self._get_preview_lighting(device, sw_effect)
+        self.preview = components.DevicePreview(device.form_factor["id"], colours, level)
         layout.addWidget(self.preview, 1)
 
         if isinstance(brightness, Backend.SliderOption):
@@ -549,32 +507,12 @@ class DevicesTab(shared.TabData):
         slider.setAccessibleName(option.label)
         slider.setProperty("focusKey", f"slider:{option.uid}:{id(option)}")
 
-        # The light follows the handle while it is dragged. A change is sent
-        # at once, then no more often than every 60 ms; the last value always
-        # gets sent.
-        throttle_timer = QTimer(slider)
-        throttle_timer.setSingleShot(True)
-        pending = []
+        debounce_timer = QTimer(slider)
+        debounce_timer.setSingleShot(True)
 
         def _slider_changed(value):
-            # Some sliders only take certain values, such as every 50 DPI
-            if getattr(option, "snap", False) and option.step > 1:
-                snapped = option.min + round((value - option.min) / option.step) * option.step
-                if snapped != value:
-                    slider.setValue(snapped)
-                    return
             on_moved(value)
-            if throttle_timer.isActive():
-                pending[:] = [True]
-                return
-            _apply_value()
-            throttle_timer.start(60)
-
-        def _throttle_ended():
-            if pending:
-                pending.clear()
-                _apply_value()
-                throttle_timer.start(60)
+            debounce_timer.start(100)
 
         def _apply_value():
             value = slider.value()
@@ -588,7 +526,7 @@ class DevicesTab(shared.TabData):
             self._refresh_preview()
 
         slider.valueChanged.connect(_slider_changed)
-        throttle_timer.timeout.connect(_throttle_ended)
+        debounce_timer.timeout.connect(_apply_value)
         return slider
 
     def _create_control_toggle(self, device, option: Backend.ToggleOption):
@@ -780,128 +718,6 @@ class DevicesTab(shared.TabData):
         layout.addWidget(self.widgets.create_row_widget(heading, [components.flow(widgets)], vertical=True))
         return container
 
-    def _create_section_switcher(self, device, section):
-        """
-        Pills for switching between what a mouse's page shows, like the
-        sections of the manufacturer's own software.
-        """
-        buttons = []
-        for key, text in (("lighting", self._("Lighting")), ("sensitivity", self._("Sensitivity"))):
-            def _choose(key=key):
-                if self.sections.get(device.serial, "lighting") != key:
-                    self.sections[device.serial] = key
-                    self.reload_device()
-            buttons.append(components.button(text, checked=(key == section), focus_key=f"section:{key}", on_click=_choose))
-        return components.flow(buttons)
-
-    def _create_sensitivity_page(self, layout, device):
-        """
-        Adds the DPI stages and polling rate of a mouse to the page.
-        """
-        sensitivity = device.sensitivity
-        enabled = [index for index, stage in enumerate(sensitivity.stages) if stage.enabled]
-
-        card = components.Card(self._("DPI stages"))
-        active = [stage for stage in sensitivity.stages if stage.active and stage.enabled]
-        number = components.label(str(active[0].dpi) if active else "–", "figure", False)
-        unit = components.label("DPI", "unit", False)
-        unit.setAlignment(Qt.AlignmentFlag.AlignBottom)
-        card.add(components.row([number, unit]))
-
-        for index in enabled:
-            card.add(self._create_stage_row(device, index, number, len(enabled) > 1))
-
-        if sensitivity.can_add_remove and len(enabled) < len(sensitivity.stages):
-            def _add():
-                if self._attempt(device, sensitivity.add_stage):
-                    self.reload_device()
-                    self.show_status(self._("Stage added."))
-            card.add(components.button(self._("Add stage"), focus_key="stage:add", on_click=_add))
-
-        card.add(components.label(self._("Stages are stored on the mouse. Its DPI button cycles through them."), "small"))
-        layout.addWidget(card)
-
-        if sensitivity.rates:
-            rate_card = components.Card(self._("Polling rate"))
-            buttons = []
-            for rate in sensitivity.rates:
-                def _set_rate(rate=rate):
-                    self.dbg.stdout(f"{device.name}: Setting polling rate to {rate} Hz", self.dbg.action, 1)
-                    if self._attempt(device, lambda: sensitivity.set_rate(rate)):
-                        for button, other in zip(buttons, sensitivity.rates):
-                            button.setChecked(other == rate)
-                        self.show_status(self._("Polling rate set to [] Hz.").replace("[]", str(rate)))
-                    else:
-                        for button, other in zip(buttons, sensitivity.rates):
-                            button.setChecked(other == sensitivity.rate)
-                buttons.append(components.button(f"{rate} Hz", checked=(rate == sensitivity.rate),
-                                                 focus_key=f"rate:{rate}", on_click=_set_rate))
-            rate_card.add(components.flow(buttons))
-            rate_card.add(components.label(self._("A higher rate reports movement more often. 1000 Hz is the usual choice for games."), "small"))
-            layout.addWidget(rate_card)
-
-    def _create_stage_row(self, device, index, number, can_remove):
-        """
-        One DPI stage: use it, set its value, make it the default or remove it.
-        """
-        sensitivity = device.sensitivity
-        stage = sensitivity.stages[index]
-
-        def _reload_after(action, message):
-            if self._attempt(device, action):
-                self._update_nav_detail(device)
-                self.reload_device()
-                self.show_status(message)
-
-        use = components.button(str(index + 1), checked=stage.active, focus_key=f"stage:use:{index}",
-                                on_click=lambda: _reload_after(lambda: sensitivity.set_active(index),
-                                                               self._("Using stage [].").replace("[]", str(index + 1))))
-        use.setAccessibleName(self._("Use stage []").replace("[]", str(index + 1)))
-        use.setMinimumWidth(40)
-
-        option = Backend.SliderOption()
-        option.uid = f"dpi_stage_{index}"
-        option.label = self._("Stage [] DPI").replace("[]", str(index + 1))
-        option.min, option.max, option.step = sensitivity.dpi_min, sensitivity.dpi_max, sensitivity.dpi_step
-        option.value = stage.dpi
-        option.suffix = option.suffix_plural = " DPI"
-        option.snap = True
-
-        def _apply(value):
-            sensitivity.set_dpi(index, value)
-            self._update_nav_detail(device)
-            if stage.active:
-                number.setText(str(stage.dpi))
-        option.apply = _apply
-
-        value = components.label(f"{stage.dpi} DPI", "muted", False)
-        value.setMinimumWidth(72)
-
-        def _moved(dpi):
-            value.setText(f"{dpi} DPI")
-            if stage.active:
-                number.setText(str(dpi))
-
-        slider = self._create_slider(device, option, _moved)
-
-        default = components.button(self._("Default"), checked=stage.default, focus_key=f"stage:default:{index}",
-                                    on_click=lambda: _reload_after(lambda: sensitivity.set_default(index),
-                                                                   self._("Stage [] is the default.").replace("[]", str(index + 1))))
-        widgets = [use, slider, value, default]
-
-        if can_remove and sensitivity.can_add_remove:
-            widgets.append(components.button(self._("Remove"), focus_key=f"stage:remove:{index}",
-                                             on_click=lambda: _reload_after(lambda: sensitivity.set_enabled(index, False),
-                                                                            self._("Stage removed."))))
-
-        row = QWidget()
-        row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(0, 0, 0, 0)
-        row_layout.setSpacing(10)
-        for widget in widgets:
-            row_layout.addWidget(widget, 1 if widget is slider else 0)
-        return row
-
     def _create_pointer_card(self, device):
         """
         Returns a card for the pointer speed, or None if it cannot be changed.
@@ -919,7 +735,7 @@ class DevicesTab(shared.TabData):
             return card
 
         active = self.middleman.get_active_parameter(option)
-        number = components.label(str(active.data) if active else "–", "figure", False)
+        number = components.label(str(active.data) if active else "–", "number", False)
         unit = components.label("DPI", "unit", False)
         unit.setAlignment(Qt.AlignmentFlag.AlignBottom)
         card.add(components.row([number, unit]))
@@ -990,24 +806,23 @@ class DevicesTab(shared.TabData):
         The lighting interface cannot be opened. Explain how to grant access.
         """
         rule = 'KERNEL=="hidraw*", ATTRS{{idVendor}}=="{0}", ATTRS{{idProduct}}=="{1}", TAG+="uaccess"'.format(device.vid.lower(), device.pid.lower())
-        command = "echo '{0}' | sudo tee /etc/udev/rules.d/60-polychromatic.rules && sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=hidraw".format(rule)
 
         layout = self._clear_page()
         card = components.Card(self._("No permission to control the mouse"))
         card.add(components.label(self._("The app cannot open [] for lighting.").replace("[]", device.name), "error"))
-        card.add(components.label(self._("Run this command in a terminal, reconnect the mouse, then retry."), "muted"))
+        card.add(components.label(self._("Add this line to a udev rules file, then reconnect the mouse."), "muted"))
 
-        code = components.label(command, "code")
+        code = components.label(rule, "code")
         code.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard)
         card.add(code)
 
-        def _copy_command():
-            QApplication.clipboard().setText(command)
-            self.show_status(self._("Command copied."))
+        def _copy_rule():
+            QApplication.clipboard().setText(rule)
+            self.show_status(self._("Rule copied."))
 
         card.add(components.row([
-            components.button(self._("Retry"), "primary", self.reload_device),
-            components.button(self._("Copy command"), on_click=_copy_command)
+            components.button(self._("Try again"), "primary", self.reload_device),
+            components.button(self._("Copy rule"), on_click=_copy_rule)
         ]))
 
         layout.addWidget(card)
@@ -1054,6 +869,13 @@ class DevicesTab(shared.TabData):
         }
 
         self.widgets.populate_empty_state(layout, title[message_id], subtitle[message_id], buttons[message_id])
+
+    def _open_online_help(self):
+        """
+        Opens the documentation online to learn more about Polychromatic's device
+        functionality.
+        """
+        self.appdata.menubar.online_help()
 
     def _start_troubleshooter(self):
         """
@@ -1137,7 +959,7 @@ class DevicesTab(shared.TabData):
 
         if self.appdata.flatpak_mode:
             # Troubleshooter not possible. Open OpenRazer wiki and remove our help button
-            buttons = [{"label": self._("Troubleshoot"), "action": self._start_troubleshooter}]
+            buttons = [{"label": self._("Troubleshooting Guide"), "action": self._start_troubleshooter}]
 
         self.widgets.populate_empty_state(layout, title, desc, buttons)
 

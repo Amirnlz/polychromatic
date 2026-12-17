@@ -5,7 +5,6 @@ import polychromatic.backends.logitech as logitech
 import polychromatic.common as common
 from polychromatic.backends._backend import Backend
 
-import errno
 import os
 import socket
 import tempfile
@@ -23,70 +22,18 @@ class FakeBase(object):
 
 
 class FakeRatbag(object):
-    """
-    Five stages (like the G102) of which the first four are in use.
-    """
     def __init__(self):
-        self.dpi = [800, 1400, 1600, 3200, 6400]
-        self.enabled = [True, True, True, True, False]
+        self.dpi = [800, 1400, 1600, 3200]
         self.active = 1400
-        self.default = 800
-        self.rate = 1000
-        self.can_disable = True
-        self.commits = 0
-        # Where ratbagd has the mouse. It changes when the mouse reconnects.
-        self.current = "/device"
 
     def find_device(self, pid):
-        return self.current
-
-    def _check(self, path):
-        if not path.startswith(self.current):
-            raise RuntimeError(f"ratbagd: no object at {path}")
-
-    def _index(self, stage_path):
-        self._check(stage_path)
-        return int(stage_path.split("/")[-1])
+        return "/device"
 
     def get_stages(self, device_path):
-        self._check(device_path)
-        return [{"path": f"{self.current}/res/{i}", "dpi": dpi, "active": dpi == self.active}
-                for i, dpi in enumerate(self.dpi) if self.enabled[i]]
+        return [{"path": f"/res/{dpi}", "dpi": dpi, "active": dpi == self.active} for dpi in self.dpi]
 
     def set_active_stage(self, device_path, stage_path):
-        self._check(device_path)
-        self.active = self.dpi[self._index(stage_path)]
-
-    def get_profile(self, device_path):
-        self._check(device_path)
-        return {
-            "path": f"{self.current}/profile", "rate": self.rate, "rates": [125, 250, 500, 1000], "can_disable": self.can_disable,
-            "stages": [{"path": f"{self.current}/res/{i}", "dpi": dpi, "active": dpi == self.active and self.enabled[i],
-                        "default": dpi == self.default, "enabled": self.enabled[i],
-                        "allowed": list(range(200, 8001, 50))} for i, dpi in enumerate(self.dpi)]}
-
-    def set_stage_dpi(self, device_path, stage_path, dpi):
-        self._check(device_path)
-        index = self._index(stage_path)
-        if self.active == self.dpi[index]:
-            self.active = dpi
-        if self.default == self.dpi[index]:
-            self.default = dpi
-        self.dpi[index] = dpi
-        self.commits += 1
-
-    def set_default_stage(self, device_path, stage_path):
-        self._check(device_path)
-        self.default = self.dpi[self._index(stage_path)]
-
-    def set_stage_enabled(self, device_path, stage_path, enabled):
-        self._check(device_path)
-        self.enabled[self._index(stage_path)] = enabled
-
-    def set_report_rate(self, device_path, profile_path, rate):
-        self._check(device_path)
-        self._check(profile_path)
-        self.rate = rate
+        self.active = int(stage_path.split("/")[-1])
 
 
 class FakeMouse(object):
@@ -148,22 +95,9 @@ class TestLogitechBackend(unittest.TestCase):
         self.backend.ratbag = FakeRatbag()
 
         self.mouse = FakeMouse()
-        self.opened = []
-        self.open_errors = []
-
-        def fake_open(lighting):
-            # Looks the node up as the real one does, then fails or answers
-            self.opened.append(lighting._current_node())
-            if self.open_errors:
-                raise self.open_errors.pop(0)
-            return self.mouse.open()
-
-        patcher = mock.patch.object(logitech.MouseLighting, "_open", fake_open)
+        patcher = mock.patch.object(logitech.MouseLighting, "_open", lambda lighting: self.mouse.open())
         patcher.start()
         self.addCleanup(patcher.stop)
-        delay = mock.patch.object(logitech, "NODE_RETRY_DELAY", 0)
-        delay.start()
-        self.addCleanup(delay.stop)
 
     def _add_hidraw(self, name, pid, descriptor):
         directory = os.path.join(self.temp.name, "hidraw", name, "device")
@@ -267,234 +201,6 @@ class TestLogitechBackend(unittest.TestCase):
         self._option("dpi_stage").apply(3200)
         self.assertEqual(self.backend.ratbag.active, 3200)
         self.assertEqual([param.data for param in self._option("dpi_stage").parameters if param.active], [3200])
-
-    def _sensitivity(self):
-        return self.backend.get_devices()[0].sensitivity
-
-    def test_sensitivity_lists_stages_and_limits(self):
-        sensitivity = self._sensitivity()
-        self.assertEqual([(s.dpi, s.enabled) for s in sensitivity.stages],
-                         [(800, True), (1400, True), (1600, True), (3200, True), (6400, False)])
-        self.assertEqual([s.dpi for s in sensitivity.stages if s.active], [1400])
-        self.assertEqual([s.dpi for s in sensitivity.stages if s.default], [800])
-        self.assertEqual((sensitivity.dpi_min, sensitivity.dpi_max, sensitivity.dpi_step), (200, 8000, 50))
-        self.assertEqual((sensitivity.rate, sensitivity.rates), (1000, [125, 250, 500, 1000]))
-        self.assertTrue(sensitivity.can_add_remove)
-
-    def test_sensitivity_dpi_snaps_to_the_mouse_steps(self):
-        sensitivity = self._sensitivity()
-        sensitivity.set_dpi(2, 1723)
-        self.assertEqual(self.backend.ratbag.dpi[2], 1700)
-        self.assertEqual(sensitivity.stages[2].dpi, 1700)
-        sensitivity.set_dpi(2, 99999)
-        self.assertEqual(self.backend.ratbag.dpi[2], 8000)
-        sensitivity.set_dpi(2, 5)
-        self.assertEqual(self.backend.ratbag.dpi[2], 200)
-
-    def test_sensitivity_active_and_default(self):
-        sensitivity = self._sensitivity()
-        sensitivity.set_active(3)
-        sensitivity.set_default(1)
-        self.assertEqual((self.backend.ratbag.active, self.backend.ratbag.default), (3200, 1400))
-        self.assertEqual([s.active for s in sensitivity.stages], [False, False, False, True, False])
-        with self.assertRaises(ValueError):
-            sensitivity.set_active(4)
-        with self.assertRaises(ValueError):
-            sensitivity.set_active(9)
-
-    def test_add_stage_uses_the_first_unused_one(self):
-        sensitivity = self._sensitivity()
-        self.assertEqual(sensitivity.add_stage(), 4)
-        self.assertTrue(self.backend.ratbag.enabled[4])
-        self.assertEqual(self.backend.ratbag.dpi[4], 3200 + 8 * 50)
-        self.assertIsNone(sensitivity.add_stage())
-
-    def test_removing_the_active_stage_moves_to_another(self):
-        sensitivity = self._sensitivity()
-        sensitivity.set_enabled(1, False)
-        self.assertFalse(self.backend.ratbag.enabled[1])
-        self.assertEqual(self.backend.ratbag.active, 800)
-
-    def test_removing_the_default_stage_moves_the_default(self):
-        sensitivity = self._sensitivity()
-        sensitivity.set_enabled(0, False)
-        self.assertEqual(self.backend.ratbag.default, 1400)
-
-    def test_last_stage_cannot_be_removed(self):
-        sensitivity = self._sensitivity()
-        for index in (0, 1, 2):
-            sensitivity.set_enabled(index, False)
-        with self.assertRaises(ValueError):
-            sensitivity.set_enabled(3, False)
-        self.assertTrue(self.backend.ratbag.enabled[3])
-
-    def test_mouse_without_add_remove(self):
-        self.backend.ratbag.can_disable = False
-        sensitivity = self._sensitivity()
-        self.assertFalse(sensitivity.can_add_remove)
-        with self.assertRaises(ValueError):
-            sensitivity.set_enabled(4, True)
-
-    def test_polling_rate(self):
-        sensitivity = self._sensitivity()
-        sensitivity.set_rate(500)
-        self.assertEqual(self.backend.ratbag.rate, 500)
-        with self.assertRaises(ValueError):
-            sensitivity.set_rate(8000)
-        sensitivity.refresh()
-        self.assertEqual(sensitivity.rate, 500)
-
-    def test_no_sensitivity_without_ratbagd(self):
-        self.backend.ratbag.find_device = mock.Mock(side_effect=OSError("no daemon"))
-        self.assertIsNone(self.backend.get_devices()[0].sensitivity)
-
-    def test_restore_sends_the_saved_lighting_again(self):
-        # What a mouse that lost its lighting needs: the same reports as when chosen
-        option = self._option("static")
-        option.colours = ["#FF8000", "#00FF00", "#0000FF"]
-        option.apply("triple")
-        chosen = self._sent()
-        self.mouse.reports.clear()
-
-        self.assertEqual(self.backend.restore_lighting(), 1)
-        self.assertEqual(self._sent(), chosen)
-
-    def test_restore_keeps_effect_and_brightness(self):
-        self._option("brightness").apply(40)
-        self._option("wave").apply()
-        chosen = self._sent()
-        self.mouse.reports.clear()
-        self.assertEqual(self.backend.restore_lighting(), 1)
-        self.assertEqual(self._sent(), chosen)
-
-    def test_restore_restores_off(self):
-        self._option("none").apply()
-        self.mouse.reports.clear()
-        self.assertEqual(self.backend.restore_lighting(), 1)
-        self.assertEqual(self._sent(), [OFF])
-
-    def test_restore_does_nothing_when_nothing_was_chosen(self):
-        self.assertEqual(self.backend.restore_lighting(), 0)
-        self.assertEqual(self.mouse.reports, [])
-
-    def test_restore_fails_loudly_when_the_mouse_cannot_be_reached(self):
-        self._option("spectrum").apply()
-        self.mouse.mode = "silent"
-        with mock.patch.object(logitech, "REPLY_TIMEOUT", 0.05):
-            with self.assertRaises(TimeoutError):
-                self.backend.restore_lighting()
-
-    def test_restore_fails_while_the_lighting_interface_is_missing(self):
-        self._option("spectrum").apply()
-        self.backend.sysfs_hidraw_path = os.path.join(self.temp.name, "empty")
-        with self.assertRaises(OSError):
-            self.backend.restore_lighting()
-
-    def test_signature_changes_when_the_mouse_reconnects(self):
-        before = self.backend.lighting_signature()
-        self.assertEqual(before, (("SERIAL1", "/dev/hidraw5"),))
-        self.backend.sysfs_usb_path = os.path.join(self.temp.name, "empty")
-        self.assertEqual(self.backend.lighting_signature(), ())
-
-    def _reconnect(self, old="hidraw5", new="hidraw7"):
-        """
-        The mouse comes back on another node, as after sleep or replugging.
-        """
-        import shutil
-        shutil.move(os.path.join(self.temp.name, "hidraw", old), os.path.join(self.temp.name, "hidraw", new))
-
-    def test_lighting_follows_the_mouse_to_a_new_node(self):
-        # A tray applet holds the device from before the mouse reconnected
-        option = self._option("spectrum")
-        option.apply()
-        self.assertEqual(self.opened[-1], "/dev/hidraw5")
-        self._reconnect()
-        option.apply()
-        self.assertEqual(self.opened[-1], "/dev/hidraw7")
-        self.assertEqual(self._sent(), [CYCLE_100])
-
-    def test_brightness_and_static_colours_follow_the_mouse_too(self):
-        brightness, static = self._option("brightness"), self._option("static")
-        self._reconnect()
-        brightness.apply(60)
-        static.colours = ["#FF0000"]
-        static.apply("single")
-        self.assertEqual(set(self.opened), {"/dev/hidraw7"})
-
-    def test_lighting_waits_for_the_mouse_to_come_back(self):
-        option = self._option("spectrum")
-        self.backend.sysfs_hidraw_path = os.path.join(self.temp.name, "empty")
-        sysfs = os.path.join(self.temp.name, "hidraw")
-        calls = []
-
-        def back_after_two_tries(lighting):
-            calls.append(1)
-            if len(calls) == 3:
-                self.backend.sysfs_hidraw_path = sysfs
-
-        with mock.patch.object(logitech.time, "sleep", lambda seconds: back_after_two_tries(None)):
-            option.apply()
-        self.assertEqual(self.opened[-1], "/dev/hidraw5")
-        self.assertEqual(self._sent(), [CYCLE_100])
-
-    def test_lighting_retries_a_node_that_is_not_usable_yet(self):
-        # The permissions of a new node are applied a moment after it appears
-        self.open_errors = [PermissionError(errno.EACCES, "no access yet")] * 2
-        self._option("spectrum").apply()
-        self.assertEqual(len(self.opened), 3)
-        self.assertEqual(self._sent(), [CYCLE_100])
-
-    def test_lighting_gives_up_when_the_node_never_works(self):
-        self.open_errors = [OSError(errno.ENODEV, "gone")] * 20
-        with self.assertRaises(OSError):
-            self._option("spectrum").apply()
-        self.assertEqual(len(self.opened), logitech.NODE_RETRIES)
-
-    def test_other_errors_are_not_retried(self):
-        self.open_errors = [OSError(errno.EMFILE, "too many open files")]
-        with self.assertRaises(OSError):
-            self._option("spectrum").apply()
-        self.assertEqual(len(self.opened), 1)
-
-    def test_no_reply_is_not_retried(self):
-        self.mouse.mode = "silent"
-        with mock.patch.object(logitech, "REPLY_TIMEOUT", 0.05):
-            with self.assertRaises(TimeoutError):
-                self._option("spectrum").apply()
-        self.assertEqual(len(self.opened), 1)
-
-    def test_failed_apply_after_reconnect_is_not_saved(self):
-        option = self._option("wave")
-        self.open_errors = [OSError(errno.ENODEV, "gone")] * 20
-        with self.assertRaises(OSError):
-            option.apply()
-        self.assertEqual(self.backend.restore_lighting(), 0)
-
-    def test_dpi_follows_the_mouse_to_a_new_path(self):
-        option = self._option("dpi_stage")
-        self.backend.ratbag.current = "/device2"
-        option.apply(3200)
-        self.assertEqual(self.backend.ratbag.active, 3200)
-
-    def test_sensitivity_follows_the_mouse_to_a_new_path(self):
-        sensitivity = self._sensitivity()
-        self.backend.ratbag.current = "/device2"
-        sensitivity.set_dpi(2, 1700)
-        self.assertEqual(self.backend.ratbag.dpi[2], 1700)
-        self.backend.ratbag.current = "/device3"
-        sensitivity.set_active(3)
-        sensitivity.set_default(1)
-        sensitivity.set_enabled(3, False)
-        self.backend.ratbag.current = "/device4"
-        sensitivity.set_rate(500)
-        self.assertEqual((self.backend.ratbag.rate, self.backend.ratbag.default), (500, 1400))
-
-    def test_sensitivity_errors_still_show_when_the_mouse_is_gone(self):
-        sensitivity = self._sensitivity()
-        self.backend.ratbag.current = "/gone"
-        self.backend.ratbag.find_device = mock.Mock(return_value=None)
-        with self.assertRaises(OSError):
-            sensitivity.set_dpi(2, 1700)
 
     def test_unknown_dpi_stage(self):
         with self.assertRaises(ValueError):

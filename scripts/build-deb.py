@@ -171,8 +171,6 @@ def build(source, output):
     copy("sources/launchers/polychromatic.desktop", "/usr/share/applications/polychromatic.desktop")
     copy("sources/launchers/polychromatic-autostart.desktop",
          "/etc/xdg/autostart/polychromatic-autostart.desktop")
-    copy("sources/launchers/polychromatic-lighting.desktop",
-         "/etc/xdg/autostart/polychromatic-lighting.desktop")
     copy("debian/copyright", f"/usr/share/doc/{PACKAGE}/copyright")
     write("/usr/lib/udev/rules.d/60-polychromatic-g102.rules", UDEV_RULES)
 
@@ -223,8 +221,7 @@ def build(source, output):
 
     write("/DEBIAN/control", control)
     write("/DEBIAN/md5sums", "".join(sorted(checksums)))
-    write("/DEBIAN/conffiles", "/etc/xdg/autostart/polychromatic-autostart.desktop\n"
-                               "/etc/xdg/autostart/polychromatic-lighting.desktop\n")
+    write("/DEBIAN/conffiles", "/etc/xdg/autostart/polychromatic-autostart.desktop\n")
     for name, script in [("postinst", POSTINST), ("prerm", PRERM)]:
         write("/DEBIAN/" + name, script)
         os.chmod(os.path.join(root, "DEBIAN", name), 0o755)

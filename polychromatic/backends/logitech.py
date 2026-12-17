@@ -21,7 +21,6 @@ The lighting protocol follows OpenRGB's LogitechG203LController
 
 DPI project URL: https://github.com/libratbag/libratbag
 """
-import errno
 import glob
 import json
 import os
@@ -41,20 +40,11 @@ HIDPP_DESCRIPTOR = bytes([0x06, 0x00, 0xFF, 0x09, 0x02])
 REPORT_LENGTH = 20
 REPLY_TIMEOUT = 0.5
 
-# The device node can vanish or be renumbered when the mouse reconnects, and
-# is briefly not usable (permissions not applied yet). Try again for a while.
-NODE_RETRIES = 4
-NODE_RETRY_DELAY = 0.5
-NODE_ERRORS = (errno.ENOENT, errno.ENODEV, errno.ENXIO, errno.EIO, errno.EACCES, errno.EPERM)
-
 # Cycle and wave period, the same value the OpenRGB CLI sends by default
 EFFECT_SPEED = 0x6010
 
 RATBAG_BUS = "org.freedesktop.ratbag1"
 RATBAG_PATH = "/org/freedesktop/ratbag1"
-
-# Resolution.Capabilities value for a stage that can be switched off
-RESOLUTION_CAP_DISABLE = 2
 
 DEFAULT_COLOURS = ["#00FF00", "#00FF00", "#00FF00"]
 
@@ -76,19 +66,9 @@ def _dim_colour(colour, brightness):
 class MouseLighting(object):
     """
     Controls the LEDs by writing HID++ reports to a hidraw node.
-
-    "node" is a path, or a function returning the current path. A function is
-    needed for anything that lives longer than the mouse stays connected: after
-    sleep or replugging, the same mouse gets a different node.
     """
     def __init__(self, node):
         self.node = node
-
-    def _current_node(self):
-        node = self.node() if callable(self.node) else self.node
-        if not node:
-            raise FileNotFoundError(errno.ENODEV, "The mouse's lighting interface is not available")
-        return node
 
     def set_off(self):
         self._run([self._effect_report(0x00)])
@@ -138,7 +118,7 @@ class MouseLighting(object):
         return report.ljust(REPORT_LENGTH, b"\x00")
 
     def _open(self):
-        return os.open(self._current_node(), os.O_RDWR)
+        return os.open(self.node, os.O_RDWR)
 
     def _run(self, reports):
         """
@@ -147,17 +127,6 @@ class MouseLighting(object):
         """
         take_control = self._report(0x0E, 0x50, [0x01, 0x03, 0x07])
 
-        for attempt in range(NODE_RETRIES):
-            try:
-                self._send(take_control, reports)
-                return
-            except OSError as e:
-                # A missing reply is not a node problem, so do not wait on it again
-                if isinstance(e, TimeoutError) or e.errno not in NODE_ERRORS or attempt + 1 == NODE_RETRIES:
-                    raise
-                time.sleep(NODE_RETRY_DELAY)
-
-    def _send(self, take_control, reports):
         fd = self._open()
         try:
             for report in [take_control] + reports:
@@ -248,208 +217,6 @@ class RatbagClient(object):
     def set_active_stage(self, device_path, stage_path):
         self._call(stage_path, "Resolution", "SetActive")
         self._call(device_path, "Device", "Commit")
-
-    def _set(self, path, interface, name, value):
-        properties = self._dbus.Interface(self._object(path), "org.freedesktop.DBus.Properties")
-        properties.Set(f"{RATBAG_BUS}.{interface}", name, value)
-
-    def _active_profile(self, device_path):
-        for profile in self._get(device_path, "Device", "Profiles"):
-            if self._get(profile, "Profile", "IsActive"):
-                return str(profile)
-
-    def _try(self, path, interface, name, fallback):
-        try:
-            return self._get(path, interface, name)
-        except Exception:
-            return fallback
-
-    def get_profile(self, device_path):
-        """
-        Return everything about the active profile that the sensitivity page
-        edits, or None:
-            {"path": (str), "rate": (int), "rates": [int], "can_disable": (bool),
-             "stages": [{"path", "dpi", "active", "default", "enabled", "allowed": [int]}]}
-        Disabled stages are included.
-        """
-        profile = self._active_profile(device_path)
-        if not profile:
-            return None
-
-        stages = []
-        can_disable = False
-        for path in self._get(profile, "Profile", "Resolutions"):
-            dpi = self._get(path, "Resolution", "Resolution")
-            if isinstance(dpi, (tuple, list)):
-                dpi = dpi[0]
-
-            capabilities = [int(cap) for cap in self._try(path, "Resolution", "Capabilities", [])]
-            can_disable = can_disable or RESOLUTION_CAP_DISABLE in capabilities
-            stages.append({
-                "path": str(path),
-                "dpi": int(dpi),
-                "active": bool(self._get(path, "Resolution", "IsActive")),
-                "default": bool(self._try(path, "Resolution", "IsDefault", False)),
-                "enabled": not bool(self._try(path, "Resolution", "IsDisabled", False)),
-                "allowed": [int(value) for value in self._try(path, "Resolution", "Resolutions", [])]
-            })
-
-        return {
-            "path": profile,
-            "rate": int(self._try(profile, "Profile", "ReportRate", 0)),
-            "rates": [int(rate) for rate in self._try(profile, "Profile", "ReportRates", [])],
-            "can_disable": can_disable,
-            "stages": stages
-        }
-
-    def set_stage_dpi(self, device_path, stage_path, dpi):
-        dbus = self._dbus
-        current = self._get(stage_path, "Resolution", "Resolution")
-        if isinstance(current, (tuple, list)):
-            # Separate X and Y axes: keep both the same
-            value = dbus.Struct((dbus.UInt32(dpi), dbus.UInt32(dpi)), signature="uu")
-        else:
-            value = dbus.UInt32(dpi)
-        self._set(stage_path, "Resolution", "Resolution", value)
-        self._call(device_path, "Device", "Commit")
-
-    def set_default_stage(self, device_path, stage_path):
-        self._call(stage_path, "Resolution", "SetDefault")
-        self._call(device_path, "Device", "Commit")
-
-    def set_stage_enabled(self, device_path, stage_path, enabled):
-        self._set(stage_path, "Resolution", "IsDisabled", self._dbus.Boolean(not enabled))
-        self._call(device_path, "Device", "Commit")
-
-    def set_report_rate(self, device_path, profile_path, rate):
-        self._set(profile_path, "Profile", "ReportRate", self._dbus.UInt32(rate))
-        self._call(device_path, "Device", "Commit")
-
-
-class MouseSensitivity(Backend.DeviceItem.Sensitivity):
-    """
-    DPI stages and polling rate, kept by the mouse and edited through ratbagd.
-    """
-    def __init__(self, ratbag, device_path):
-        super().__init__()
-        self._ratbag = ratbag
-        # A path, or a function returning the current one
-        self._find_path = device_path if callable(device_path) else (lambda: device_path)
-        self._device_path = self._find_path()
-        self._profile = ""
-        self._paths = []
-        self.refresh()
-
-    def _reload_paths(self):
-        """
-        The mouse may have reconnected, which changes where ratbagd has it.
-        """
-        self._device_path = self._find_path()
-        if not self._device_path:
-            raise OSError(errno.ENODEV, "ratbagd does not see the mouse")
-        info = self._ratbag.get_profile(self._device_path)
-        if not info:
-            raise RuntimeError("ratbagd has no active profile for this mouse")
-        self._profile = info["path"]
-        self._paths = [stage["path"] for stage in info["stages"]]
-
-    def _write(self, action):
-        """
-        Run action(device path, stage paths, profile path). If it fails, find the
-        mouse again and give it one more go.
-        """
-        try:
-            action()
-        except Exception:
-            self._reload_paths()
-            action()
-
-    def refresh(self):
-        self._device_path = self._find_path() or self._device_path
-        info = self._ratbag.get_profile(self._device_path)
-        if not info:
-            raise RuntimeError("ratbagd has no active profile for this mouse")
-
-        self._profile = info["path"]
-        self._paths = [stage["path"] for stage in info["stages"]]
-        self.stages = []
-        for item in info["stages"]:
-            stage = Backend.DeviceItem.Sensitivity.Stage()
-            stage.dpi, stage.active = item["dpi"], item["active"]
-            stage.default, stage.enabled = item["default"], item["enabled"]
-            self.stages.append(stage)
-
-        allowed = sorted({value for item in info["stages"] for value in item["allowed"]})
-        self._allowed = allowed
-        if len(allowed) > 1:
-            self.dpi_min, self.dpi_max = allowed[0], allowed[-1]
-            steps = [b - a for a, b in zip(allowed, allowed[1:])]
-            self.dpi_step = min(steps) if len(allowed) > 2 else 50
-        self.can_add_remove = info["can_disable"]
-        self.rate, self.rates = info["rate"], sorted(info["rates"])
-
-    def _stage(self, index):
-        if not 0 <= index < len(self.stages):
-            raise ValueError(f"No DPI stage {index}")
-        return self.stages[index]
-
-    def _snap(self, dpi):
-        dpi = int(dpi)
-        if self._allowed:
-            return min(self._allowed, key=lambda value: abs(value - dpi))
-        dpi = max(self.dpi_min, min(self.dpi_max, dpi))
-        return self.dpi_min + round((dpi - self.dpi_min) / self.dpi_step) * self.dpi_step
-
-    def set_dpi(self, index, dpi):
-        stage = self._stage(index)
-        dpi = self._snap(dpi)
-        self._write(lambda: self._ratbag.set_stage_dpi(self._device_path, self._paths[index], dpi))
-        stage.dpi = dpi
-
-    def set_active(self, index):
-        stage = self._stage(index)
-        if not stage.enabled:
-            raise ValueError("That DPI stage is not in use")
-        self._write(lambda: self._ratbag.set_active_stage(self._device_path, self._paths[index]))
-        for other in self.stages:
-            other.active = other is stage
-
-    def set_default(self, index):
-        stage = self._stage(index)
-        if not stage.enabled:
-            raise ValueError("That DPI stage is not in use")
-        self._write(lambda: self._ratbag.set_default_stage(self._device_path, self._paths[index]))
-        for other in self.stages:
-            other.default = other is stage
-
-    def set_enabled(self, index, enabled):
-        stage = self._stage(index)
-        if stage.enabled == bool(enabled):
-            return
-        if not self.can_add_remove:
-            raise ValueError("This mouse cannot add or remove DPI stages")
-
-        if not enabled:
-            others = [i for i, other in enumerate(self.stages) if other.enabled and i != index]
-            if not others:
-                raise ValueError("At least one DPI stage must stay in use")
-            # The mouse needs an active and a default stage that are in use
-            if stage.active:
-                self.set_active(others[0])
-            if stage.default:
-                self.set_default(others[0])
-
-        self._write(lambda: self._ratbag.set_stage_enabled(self._device_path, self._paths[index], bool(enabled)))
-        stage.enabled = bool(enabled)
-        if not enabled:
-            stage.active = stage.default = False
-
-    def set_rate(self, rate):
-        rate = int(rate)
-        if rate not in self.rates:
-            raise ValueError(f"The mouse does not support {rate} Hz")
-        self._write(lambda: self._ratbag.set_report_rate(self._device_path, self._profile, rate))
-        self.rate = rate
 
 
 class LightingState(object):
@@ -551,42 +318,6 @@ class LogitechBackend(Backend):
             mice.append({"pid": pid, "serial": serial})
         return mice
 
-    def lighting_signature(self):
-        """
-        Returns a tuple that changes when a mouse is added, removed or
-        reconnected (its device node changes).
-        """
-        return tuple((mouse["serial"], self._find_hidraw(mouse["pid"])) for mouse in self._find_mice())
-
-    def restore_lighting(self):
-        """
-        Send the lighting last applied to each mouse again, for when the mouse
-        has lost it (after sleep, or being unplugged). Raises if a mouse that
-        had lighting saved cannot be reached. Returns the number restored.
-        """
-        restored = 0
-        failure = None
-        for mouse in self._find_mice():
-            state = LightingState(os.path.join(self.get_backend_storage_path(), f"{mouse['serial']}.json"))
-            state.load()
-            if not state.effect:
-                continue
-
-            node = self._find_hidraw(mouse["pid"])
-            if not node:
-                failure = failure or OSError(f"{mouse['serial']}: lighting interface is not available yet")
-                continue
-
-            try:
-                self._send_lighting(MouseLighting(node), state.effect, state.variant, state.colours, state.brightness)
-                restored += 1
-            except (OSError, TimeoutError) as e:
-                failure = failure or e
-
-        if failure:
-            raise failure
-        return restored
-
     def _find_hidraw(self, pid):
         """
         Return the /dev path of the mouse's lighting interface, or None.
@@ -628,8 +359,6 @@ class LogitechBackend(Backend):
                 for zone in self.zones:
                     for option in zone.options:
                         option.refresh()
-                if self.sensitivity:
-                    self.sensitivity.refresh()
 
         device = LogitechDeviceItem()
         device.backend = self
@@ -645,28 +374,15 @@ class LogitechBackend(Backend):
         zone.icon = device.form_factor["icon"]
         device.zones = [zone]
 
-        pid = mouse["pid"]
-        if self._find_hidraw(pid):
-            # Found again on every use: the node changes when the mouse reconnects
-            zone.options += self._get_lighting_options(device.serial, MouseLighting(lambda: self._find_hidraw(pid)))
+        node = self._find_hidraw(mouse["pid"])
+        if node:
+            zone.options += self._get_lighting_options(device.serial, MouseLighting(node))
 
         dpi = self._get_dpi_option(mouse["pid"])
         if dpi:
             zone.options.append(dpi)
-            device.sensitivity = self._get_sensitivity(mouse["pid"])
 
         return device
-
-    def _get_sensitivity(self, pid):
-        """
-        Return the editable DPI stages and polling rate, or None if ratbagd
-        cannot provide them.
-        """
-        try:
-            return MouseSensitivity(self.ratbag, lambda: self.ratbag.find_device(pid))
-        except Exception as e:
-            self.debug(f"Sensitivity editing unavailable: {e}")
-            return None
 
     def _send_lighting(self, lighting, effect, variant, colours, brightness):
         """
@@ -806,16 +522,11 @@ class LogitechBackend(Backend):
             return None
 
         ratbag = self.ratbag
-
-        def device_path():
-            # ratbagd numbers devices again when the mouse reconnects
-            path = ratbag.find_device(pid)
-            if not path:
-                raise OSError(errno.ENODEV, "ratbagd does not see the mouse")
-            return path
-
         try:
-            stages = ratbag.get_stages(device_path())
+            device_path = ratbag.find_device(pid)
+            if not device_path:
+                return None
+            stages = ratbag.get_stages(device_path)
         except Exception as e:
             self.debug(f"DPI control unavailable: {e}")
             return None
@@ -825,16 +536,15 @@ class LogitechBackend(Backend):
 
         class DPIStageOption(Backend.MultipleChoiceOption):
             def refresh(self):
-                current = ratbag.get_stages(device_path())
+                current = ratbag.get_stages(device_path)
                 active = [stage["dpi"] for stage in current if stage["active"]]
                 for param in self.parameters:
                     param.active = param.data in active
 
             def apply(self, dpi=None):
-                path = device_path()
-                for stage in ratbag.get_stages(path):
+                for stage in ratbag.get_stages(device_path):
                     if stage["dpi"] == int(dpi):
-                        ratbag.set_active_stage(path, stage["path"])
+                        ratbag.set_active_stage(device_path, stage["path"])
                         for param in self.parameters:
                             param.active = param.data == int(dpi)
                         return
