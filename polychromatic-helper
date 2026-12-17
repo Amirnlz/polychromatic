@@ -56,11 +56,16 @@ class PolychromaticHelper(PolychromaticBase):
         self.init_base(__file__, sys.argv)
         self.args = self._parse_parameters()
         self.preferences = preferences.load_file(self.paths.preferences)
-        self.middleman.init()
+        if not self.args.keep_lighting:
+            # That mode only needs one backend, which it loads itself
+            self.middleman.init()
 
     def start(self):
         if self.args.autostart:
             self.autostart()
+
+        elif self.args.keep_lighting:
+            self.keep_lighting()
 
         elif self.args.monitor_triggers:
             self.monitor_triggers()
@@ -83,6 +88,7 @@ class PolychromaticHelper(PolychromaticBase):
 
         # Operations
         parser.add_argument("--autostart", action="store_true")
+        parser.add_argument("--keep-lighting", action="store_true")
         parser.add_argument("--monitor-triggers", action="store_true")
         parser.add_argument("--run-fx", action="store")
 
@@ -125,6 +131,10 @@ class PolychromaticHelper(PolychromaticBase):
 
         This instance will exit as soon as the checks have completed.
         """
+        # Put the mouse's lighting back after sleep or replugging. This comes
+        # first so nothing below can stop it from starting.
+        procpid.ProcessManager("helper").start_component(["--keep-lighting"])
+
         # If backend(s) haven't initialised already, wait for them.
         timeout = 10
         while len(self.middleman.backends) == 0 and timeout > 0:
@@ -176,6 +186,33 @@ class PolychromaticHelper(PolychromaticBase):
                 process.start_component()
             else:
                 self.dbg.stdout("Tray applet not installed. Skipping.", self.dbg.warning, 1)
+
+    def keep_lighting(self):
+        """
+        Stay running, putting the lighting of mice that forget it back: at
+        login, after the computer wakes from sleep and when a mouse is
+        plugged in again. Only one of these runs at a time.
+        """
+        import fcntl
+        import polychromatic.backends.logitech as logitech
+        from polychromatic.lightingwatch import LightingWatcher
+
+        os.makedirs(self.paths.pid_dir, exist_ok=True)
+        lock = open(os.path.join(self.paths.pid_dir, "keep-lighting.lock"), "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.dbg.stdout("Already keeping the lighting.", self.dbg.warning, 1)
+            return
+
+        backend = logitech.LogitechBackend(self)
+        watcher = LightingWatcher(
+            backend.restore_lighting,
+            backend.lighting_signature,
+            # Not only for verbose: what happened to the lighting is worth keeping
+            log=lambda message: self.dbg.stdout(message, self.dbg.action))
+        self.dbg.stdout("Keeping the lighting of mice.", self.dbg.action)
+        watcher.run()
 
     def monitor_triggers(self):
         """

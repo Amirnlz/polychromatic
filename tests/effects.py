@@ -53,6 +53,41 @@ class TestEffects(unittest.TestCase):
         data2 = self.fileman.get_item(path)
         self.assertEqual(type(data2), dict, "Could not create a scripted effect")
 
+    def test_bundled_effects_are_valid(self):
+        paths = glob.glob(os.path.join(self.paths.data_dir, "effects", "*.json"))
+        self.assertTrue(paths, "No bundled effects found")
+        for path in paths:
+            data = self.fileman.get_item(path)
+            self.assertEqual(type(data), dict, "Bundled effect is invalid: " + path)
+
+    def test_spirals(self):
+        path = os.path.join(self.paths.data_dir, "effects", "spirals.json")
+        data = self.fileman.get_item(path)
+        self.assertEqual(data["type"], effects.TYPE_SEQUENCE)
+        self.assertEqual((data["map_cols"], data["map_rows"]), (18, 6))
+        self.assertTrue(data["loop"])
+
+        # Only keys the keyboard has are lit, and every frame lights all of them
+        with open(os.path.join(self.paths.data_dir, "devicemaps", "huntsman_te_en_US.json")) as f:
+            cells = {(str(x), str(y)) for x, y in json.load(f).values()}
+        for frame in data["frames"]:
+            lit = {(x, y) for x in frame for y in frame[x]}
+            self.assertEqual(lit, cells)
+            for x in frame:
+                for colour in frame[x].values():
+                    self.assertTrue(common.validate_hex(colour), colour)
+
+        # The loop has no visible jump where it starts again
+        def difference(a, b):
+            total = 0
+            for x in a:
+                for y in a[x]:
+                    total += sum(abs(int(a[x][y][i:i + 2], 16) - int(b[x][y][i:i + 2], 16)) for i in (1, 3, 5))
+            return total
+        frames = data["frames"]
+        steps = [difference(frames[i], frames[(i + 1) % len(frames)]) for i in range(len(frames))]
+        self.assertLess(steps[-1], 1.5 * sum(steps) / len(steps))
+
     def test_create_sequence_effect(self):
         data1 = self.fileman.init_data("My Sequence Effect", effects.TYPE_SEQUENCE)
         success, path = self.fileman.save_item(data1)
@@ -69,31 +104,39 @@ class TestEffects(unittest.TestCase):
         success, path = self.fileman.save_item(data)
         self.assertTrue(os.path.exists(path), "Failed to process Unicode characters")
 
+    def _local_items(self):
+        """
+        The effects made by the user. The bundled ones must stay untouched.
+        """
+        local = os.path.realpath(self.fileman.local_path)
+        return [item for item in self.fileman.get_item_list()
+                if os.path.realpath(os.path.dirname(item["path"])) == local]
+
     def test_get_effect_list(self):
         items = self.fileman.get_item_list()
         self.assertGreaterEqual(len(items), 3, "Could not get a list of effects")
 
     def test_get_effect(self):
-        items = self.fileman.get_item_list()
+        items = self._local_items()
         data = self.fileman.get_item(items[0]["path"])
         self.assertEqual(type(data["name"]), str, "Could not get an effect")
 
     def test_delete_effect(self):
-        items = self.fileman.get_item_list()
+        items = self._local_items()
         data = self.fileman.get_item(items[0]["path"])
         path_to_delete = data["parsed"]["path"]
         self.fileman.delete_item(path_to_delete)
         self.assertEqual(os.path.exists(path_to_delete), False, "Could not delete an effect")
 
     def test_clone_effect(self):
-        items = self.fileman.get_item_list()
+        items = self._local_items()
         data = self.fileman.get_item(items[0]["path"])
         source_path = data["parsed"]["path"]
         cloned_path = self.fileman.clone_item(source_path)
         self.assertEqual(os.path.exists(source_path), os.path.exists(cloned_path), "Could not clone an effect")
 
     def test_rename_effect(self):
-        items = self.fileman.get_item_list()
+        items = self._local_items()
         data = self.fileman.get_item(items[0]["path"])
         orig_path = data["parsed"]["path"]
         data["name"] = "NEW NAME"
@@ -101,7 +144,7 @@ class TestEffects(unittest.TestCase):
         self.assertEqual(os.path.exists(orig_path), False, "Could not rename an effect")
 
     def test_saving_duplicate_name(self):
-        items = self.fileman.get_item_list()
+        items = self._local_items()
         data = self.fileman.get_item(items[0]["path"])
         orig_path = data["parsed"]["path"]
         success, new_path = self.fileman.save_item(data)
